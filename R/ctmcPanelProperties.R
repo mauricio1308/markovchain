@@ -32,7 +32,9 @@
 #'   `"from->to"`). With `method = "bootstrap"` it has the matrix of
 #'   `replicates` (one row per replicate, `NA` when omitted), the number of replicates `failures`
 #'   in which each statistic could not be computed and the number `unconverged`
-#'   of refits whose EM algorithm stopped before converging, which are omitted.
+#'   of refits whose EM algorithm stopped before converging, which are omitted,
+#'   and the number `closed` of the other refits with a state that the model lets
+#'   the chain leave but whose rates were all estimated at zero.
 #'
 #' @details `method = "delta"` propagates the covariance matrix of the rates
 #'   returned by [ctmcFitPanel()] (`fit$vcov`, from the Hessian of the log
@@ -48,11 +50,15 @@
 #'
 #'   `method = "bootstrap"` resamples the subjects with replacement, refits
 #'   the model of `fit` (same states, allowed transitions and `deathExact`)
-#'   to each sample, starting the EM algorithm from the estimate with
+#'   to each sample, starting the EM algorithm from the estimate, with the
+#'   rates close to zero raised a little so that they can move, and
 #'   tolerance `max(tol, 1e-8)`, and takes the standard deviation and the
 #'   percentiles of the statistics over the replicates. A refit that fails
 #'   or does not converge is omitted and counted, with a warning when they are
-#'   more than 5%. It needs a few seconds per hundred
+#'   more than 5%. When every rate of leaving a state is estimated at zero, the
+#'   state is absorbing in that refit, and a time to absorption would count the
+#'   time to it. The statistics that depend on this are omitted, with a warning;
+#'   the others, such as a transition probability, are kept. The bootstrap needs a few seconds per hundred
 #'   replicates for a few hundred subjects, but it does not rely on the normal
 #'   approximation. The intervals of the two methods should be close when the
 #'   sample is large. When they are not, neither is safe: the sample is small
@@ -100,6 +106,16 @@ ctmcPanelProperties <- function(fit, statistics = "meanAbsorptionTime",
   if (any(!is.finite(estimate))) stop("non-finite statistic at the estimate.")
   widths <- evaluated$widths
   labels <- evaluated$labels
+  closed <- .closedByEstimate(chain, fit$allowed)
+  if (length(closed)) {
+    jump <- .jumpsAtZero(chain, fit$allowed, closed, estimate, statistics, widths)
+    if (any(jump)) {
+      warning("every rate of leaving ", paste(closed, collapse = ", "), " was estimated at zero, so ",
+              "the state is absorbing in the estimate, although the model lets the chain leave it. ",
+              "It counts as one more absorbing state in: ", paste(labels[jump], collapse = ", "),
+              ". A time to absorption is then the time to it or to the other absorbing states.")
+    }
+  }
   res <- if (method == "delta") {
     .panelDelta(fit, chain, statistics, parsed$builtinName, widths, labels, estimate,
                 level, transform)
@@ -109,6 +125,31 @@ ctmcPanelProperties <- function(fit, statistics = "meanAbsorptionTime",
   }
   structure(c(list(estimate = estimate), res, list(method = method, level = level, chain = chain)),
             class = "ctmcPanelProperties")
+}
+
+# States that the model lets the chain leave but whose rates were all estimated at
+# exactly zero: the estimate makes them absorbing.
+.closedByEstimate <- function(chain, allowed) {
+  Q <- if (chain@byrow) chain@generator else t(chain@generator)
+  diag(Q) <- 0
+  chain@states[rowSums(allowed) > 0 & rowSums(Q) == 0]
+}
+
+# Do the statistics jump at such an estimate? They are computed again with very
+# small rates of leaving the closed states, which leave the likelihood as it is.
+# A time to absorption then goes from an ordinary value to a huge one; a transition
+# probability hardly moves.
+.jumpsAtZero <- function(chain, allowed, closed, value, statistics, widths) {
+  Q <- if (chain@byrow) chain@generator else t(chain@generator)
+  small <- 1e-10 * max(abs(diag(Q)))
+  if (small == 0) return(rep(FALSE, length(value)))
+  for (i in match(closed, chain@states)) Q[i, allowed[i, ]] <- small
+  diag(Q) <- 0
+  diag(Q) <- -rowSums(Q)
+  near <- .evaluateStatistics(new("ctmc", states = chain@states, byrow = TRUE, generator = Q,
+                                  name = chain@name), statistics, widths)
+  !is.finite(near) | !is.finite(value) |
+    abs(near - value) > 1e-8 + 1e-4 * pmax(abs(near), abs(value))
 }
 
 # Delta method: the covariance matrix of the free rates of the fit, taken to the
@@ -165,6 +206,19 @@ ctmcPanelProperties <- function(fit, statistics = "meanAbsorptionTime",
        vcov = S, jacobian = J)
 }
 
+# Starting rates for the refits: the estimate, with every allowed rate at least 1% of
+# the largest exit rate. An estimate at zero is a very small positive number, which the
+# EM algorithm raises so slowly that it can stop before the maximum, although
+# another sample can ask for a rate well above zero.
+.awayFromZero <- function(chain, allowed) {
+  Q <- if (chain@byrow) chain@generator else t(chain@generator)
+  Q[allowed] <- pmax(Q[allowed], 0.01 * max(abs(diag(Q))))
+  diag(Q) <- 0
+  diag(Q) <- -rowSums(Q)
+  dimnames(Q) <- list(chain@states, chain@states)
+  Q
+}
+
 # Bootstrap over subjects: refit the model to resampled subjects.
 .panelBootstrap <- function(fit, chain, statistics, widths, labels, estimate, level, data,
                             nboot, seed) {
@@ -185,20 +239,36 @@ ctmcPanelProperties <- function(fit, statistics = "meanAbsorptionTime",
                                   maxIter = a$maxIter, tol = max(a$tol, 1e-8), se = FALSE,
                                   deathExact = deathExact))
   }
+  start <- .awayFromZero(chain, fit$allowed)
   one <- function() {
     sample <- panels[sample.int(N, N, replace = TRUE)]
-    f <- tryCatch(refit(sample, chain), error = function(e) {
+    f <- tryCatch(refit(sample, start), error = function(e) {
       tryCatch(refit(sample, NULL), error = function(e2) NULL)
     })
-    if (is.null(f)) return(c(rep(NA_real_, length(estimate)), NA_real_))
-    c(.evaluateStatistics(f$estimate, statistics, widths), as.numeric(!f$converged))
+    if (is.null(f)) return(c(rep(NA_real_, length(estimate)), NA_real_, 0))
+    value <- .evaluateStatistics(f$estimate, statistics, widths)
+    # a state left without exits makes some statistics mean something else
+    closed <- .closedByEstimate(f$estimate, f$allowed)
+    if (length(closed)) {
+      value[.jumpsAtZero(f$estimate, f$allowed, closed, value, statistics, widths)] <- NA_real_
+    }
+    c(value, as.numeric(!f$converged), length(closed) > 0 && f$converged)
   }
   draws <- .withLocalSeed(seed, do.call(rbind, lapply(seq_len(as.integer(nboot)), function(b) one())))
+  closed <- sum(draws[, ncol(draws)])
+  draws <- draws[, -ncol(draws), drop = FALSE]
   notConverged <- draws[, ncol(draws)] %in% 1
   unconverged <- sum(notConverged)
   reps <- draws[, -ncol(draws), drop = FALSE]
   dimnames(reps) <- list(NULL, labels)
   failures <- stats::setNames(colSums(!is.finite(reps)), labels)
+  lost <- colSums(!is.finite(reps[!notConverged, , drop = FALSE])) > 0
+  if (closed > 0 && any(lost)) {
+    warning("in ", closed, " of ", nrow(reps), " refits every rate of leaving some state was ",
+            "estimated at zero, although the model lets the chain leave it. The replicates of ",
+            paste(labels[lost], collapse = ", "), " that depend on it are omitted; a time to ",
+            "absorption can be infinite in them, so its upper limit can be too low.")
+  }
   # a refit that stopped early is not an estimate: it does not enter the results
   reps[notConverged, ] <- NA_real_
   omitted <- colSums(!is.finite(reps))
@@ -219,7 +289,7 @@ ctmcPanelProperties <- function(fit, statistics = "meanAbsorptionTime",
   }, numeric(2)))
   dimnames(ci) <- list(labels, sprintf("%g%%", 100 * c(alpha, 1 - alpha)))
   list(se = stats::setNames(se, labels), ci = ci, replicates = reps, failures = failures,
-       unconverged = unconverged)
+       unconverged = unconverged, closed = closed)
 }
 
 #' @method print ctmcPanelProperties
